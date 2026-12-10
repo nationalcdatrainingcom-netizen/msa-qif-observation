@@ -674,6 +674,62 @@ async function fetchLeapProfiles(emails) {
 // and the current pairings. The same endpoint serves both roles
 // because the FRONTEND decides whether to render edit controls.
 // ──────────────────────────────────────────────────────────────────
+// Center progress download (Mary, Dec 10, 2026): one CSV row per mentor and mentee in ONE center.
+// A program director always gets their own center (whatever they ask for); an admin picks the center.
+// Lets a center keep MSA progress in its own records without linking any system to MSA.
+app.get('/api/center-progress.csv', requireAdminOrDirector, async (req, res) => {
+  const centerId = req.session.role === 'program_director' ? req.session.centerId : parseInt(req.query.center, 10);
+  if (!centerId) return res.status(400).json({ error: 'Choose a center' });
+  try {
+    const center = (await pool.query('SELECT id, name FROM centers WHERE id=$1', [centerId])).rows[0];
+    if (!center) return res.status(404).json({ error: 'Center not found' });
+    const people = (await pool.query(
+      `SELECT u.id, u.full_name, u.email, u.role, u.mentor_user_id, m.full_name AS mentor_name
+         FROM users u LEFT JOIN users m ON m.id = u.mentor_user_id
+        WHERE u.center_id=$1 AND u.active=TRUE AND u.role IN ('mentor','mentee')
+        ORDER BY u.role, u.full_name`, [centerId])).rows;
+    const ids = people.map(p => p.id);
+    const by = async (sql) => { try { return (await pool.query(sql, [ids])).rows; } catch (e) { return []; } };
+    const training = await by(`SELECT user_id, completed_modules, current_module FROM training_progress WHERE user_id = ANY($1::int[])`);
+    const certs = await by(`SELECT DISTINCT ON (user_id) user_id, to_char(certified_on,'YYYY-MM-DD') AS certified_on,
+        to_char(expires_on,'YYYY-MM-DD') AS expires_on FROM certifications WHERE user_id = ANY($1::int[]) ORDER BY user_id, created_at DESC`);
+    const obs = await by(`SELECT mentee_id AS user_id, COUNT(DISTINCT week_number)::int AS weeks FROM tally_observations
+        WHERE mentee_id = ANY($1::int[]) GROUP BY mentee_id`);
+    const refl = await by(`SELECT user_id, COUNT(*) FILTER (WHERE reflection_type='weekly')::int AS weekly,
+        to_char(MAX(updated_at),'YYYY-MM-DD') AS last FROM reflections WHERE user_id = ANY($1::int[]) GROUP BY user_id`);
+    const meet = await by(`SELECT DISTINCT ON (user_id) user_id, week_number, responses->>'meeting_check' AS answer
+        FROM reflections WHERE user_id = ANY($1::int[]) AND reflection_type='weekly' AND responses ? 'meeting_check'
+        ORDER BY user_id, updated_at DESC`);
+    const map = rows => Object.fromEntries(rows.map(r => [r.user_id, r]));
+    const T = map(training), C = map(certs), O = map(obs), R = map(refl), M = map(meet);
+    const mentees = {}; people.filter(p => p.role === 'mentee' && p.mentor_user_id).forEach(p => {
+      (mentees[p.mentor_user_id] = mentees[p.mentor_user_id] || []).push(p.full_name); });
+    const q = v => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+    const today = new Date().toISOString().slice(0, 10);
+    const lines = [['Center', 'Name', 'Email', 'Role', 'Paired with', 'Training modules done (of 12)', 'Current module',
+      'Certified Mentor on', 'Certification expires', 'Weeks observed', 'Weekly reflections', 'Last weekly meeting answer',
+      'Last activity', 'Downloaded on'].map(q).join(',')];
+    people.forEach(p => {
+      const t = T[p.id], c = C[p.id], m = M[p.id], r = R[p.id];
+      lines.push([center.name, p.full_name, p.email, p.role === 'mentor' ? 'Mentor' : 'Mentee',
+        p.role === 'mentor' ? (mentees[p.id] || []).join('; ') : (p.mentor_name || ''),
+        p.role === 'mentor' ? ((t && t.completed_modules) || []).filter(n => n >= 1 && n <= 12).length : '',
+        p.role === 'mentor' && t && t.current_module ? t.current_module : '',
+        c ? c.certified_on : '', c ? c.expires_on : '',
+        p.role === 'mentee' ? (O[p.id] ? O[p.id].weeks : 0) : '',
+        r ? r.weekly : 0, m && m.answer ? `${m.answer} (week ${m.week_number})` : '',
+        r ? r.last : '', today].map(q).join(','));
+    });
+    const file = (center.name || 'center').replace(/[^A-Za-z0-9 _-]/g, '').trim().replace(/\s+/g, '-') + '-MSA-progress-' + today + '.csv';
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
+    res.send('﻿' + lines.join('\r\n'));
+  } catch (e) {
+    console.error('Center progress CSV error:', e);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 app.get('/api/center/:id/detail', requireAdminOrDirector, async (req, res) => {
   const centerId = parseInt(req.params.id);
   if (!centerId) return res.status(400).json({ error: 'Invalid center id' });
